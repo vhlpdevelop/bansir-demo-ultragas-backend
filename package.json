@@ -22,10 +22,12 @@
     "test": "node scripts/test-unit.js"
   },
   "dependencies": {
+    "@aws-sdk/client-cloudwatch": "3.1159.0",
     "@aws-sdk/client-lambda": "^3.1159.0",
     "@aws-sdk/client-s3": "^3.1157.0",
     "@aws-sdk/client-secrets-manager": "^3.1168.0",
     "@aws-sdk/s3-request-presigner": "3.1157.0",
+    "@langchain/langgraph": "^1.7.7",
     "@nfewizard/danfe": "1.0.7",
     "@nfewizard/nfce": "1.0.6",
     "axios": "^1.21.0",

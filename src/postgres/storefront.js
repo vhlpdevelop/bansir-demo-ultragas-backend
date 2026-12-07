@@ -17,6 +17,12 @@ import {registerSale,saleView} from './sales.js';
 import {queueWhatsapp} from './whatsapp.js';
 import {pricingDay,productQuote,basketShipping,storeTimeZones} from './product-pricing.js';
 import {agreementLock,agreementPermission,customerAgreement} from './agreements.js';
+import {
+ loadPublicStorefrontCatalog,
+ publicStorefrontLlmsTxt,
+ renderStorefrontSsrHtml,
+ resolveSpaAssetTags
+} from './storefront-seo-ssr.js';
 
 const money=z.number().int().min(0).max(1000000000),slugInput=z.string().regex(/^[a-z0-9][a-z0-9-]{2,62}$/),text=z.string().trim();
 const image=z.string().url().max(2048).refine(v=>{try{const u=new URL(v);return u.protocol==='https:'&&!u.username&&!u.password;}catch{return false;}},'Use uma URL HTTPS de imagem.');
@@ -30,7 +36,8 @@ export const defaultStorefront={name:'Ultragas',headline:'Seu gás e sua água, 
 const tokenHash=token=>createHash('sha256').update(token).digest('hex');
 const escapeXml=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&apos;');
 let sitemapCache={xml:'',expiresAt:0,pending:null};
-export function clearStorefrontSitemapCache(){sitemapCache={xml:'',expiresAt:0,pending:null};}
+let llmsCache={text:'',expiresAt:0,pending:null};
+export function clearStorefrontSitemapCache(){sitemapCache={xml:'',expiresAt:0,pending:null};llmsCache={text:'',expiresAt:0,pending:null};}
 export async function publicStorefrontSitemap(database,{baseUrl='https://gas.bansir.com.br'}={}){
  const c=await database.pool.connect();let discard;
  try{
@@ -67,53 +74,8 @@ async function checkout(c){const row=(await c.query('SELECT id,phone FROM bansir
 const checkoutToken=req=>{const value=req.get('X-Checkout-Token')||'';if(!/^[a-f0-9]{64}$/.test(value))throw httpError(401,'Informe seu celular para iniciar o pedido.','CHECKOUT_REQUIRED');return tokenHash(value);};
 const publicOrderInput=z.object({requestKey:z.uuid(),customerName:text.min(2).max(200),preferredPayment:z.enum(['cash','pix','credit_card','debit_card']).optional(),deliveryLocation:deliveryLocation.optional(),deliveryAddress:text.max(1000).default(''),fulfillment:z.enum(['pickup','delivery']),zoneId:text.max(60).default(''),expectedShippingCents:money,items:z.array(z.object({productId:z.uuid(),quantity:z.number().int().min(1).max(100),expectedUnitPriceCents:money.refine(n=>n>0)}).strict()).min(1).max(50)}).strict();
 
-export function mountPublicStorefront(app,{database,route,clock=()=>new Date(),imageStorage,geocoder=createDeliveryGeocoder()}){
- const sitemapLimit=rateLimit({windowMs:60000,limit:30,standardHeaders:'draft-7',legacyHeaders:false});
- const reads=rateLimit({windowMs:60000,limit:120,standardHeaders:'draft-7',legacyHeaders:false});
- const starts=rateLimit({windowMs:3600000,limit:20,standardHeaders:'draft-7',legacyHeaders:false});
- const writes=rateLimit({windowMs:900000,limit:30,standardHeaders:'draft-7',legacyHeaders:false});
- app.get('/api/v1/public/stores/sitemap.xml',sitemapLimit,async(_req,res,next)=>{
-  try{
-   const now=clock().getTime();
-   if(!sitemapCache.xml||now>=sitemapCache.expiresAt){
-    if(!sitemapCache.pending)sitemapCache.pending=publicStorefrontSitemap(database).then(xml=>{sitemapCache={xml,expiresAt:clock().getTime()+60000,pending:null};return xml;}).catch(err=>{sitemapCache.pending=null;throw err;});
-    await sitemapCache.pending;
-   }
-   res.set({'Content-Type':'application/xml; charset=utf-8','Cache-Control':'public, max-age=300','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'",'X-Robots-Tag':'noindex'}).status(200).send(sitemapCache.xml);
-  }catch(e){next(e);}
- });
- app.get('/api/v1/public/stores/:slug/products/:id/image',reads,async(req,res,next)=>{
-  try{const result=await publicStorefront(database,req.params.slug,null,async(c,store)=>{
-   const id=z.uuid().parse(req.params.id);
-   if(!store.config.productIds?.includes(id))throw httpError(404,'Imagem não encontrada.','NOT_FOUND');
-   const p=(await c.query('SELECT image_id,image_key,image_mime FROM bansir.products WHERE id=$1 AND active',[id])).rows[0];
-   if(!p?.image_key)throw httpError(404,'Imagem não encontrada.','NOT_FOUND');
-   return readProductImage(p,imageStorage);
-  });res.set({'Content-Type':result.mime,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}).send(result.body);}catch(e){next(e);}
- });
- app.get('/api/v1/public/stores/:slug',reads,route(async req=>({data:await publicStorefront(database,req.params.slug,null,async(c,store)=>{
-  const products=(await c.query('SELECT id,name,price_cents,fulfillment_pricing,gas_do_povo,gas_do_povo_delivery,stock,unit,brand,category,image_id FROM bansir.products WHERE id=ANY($1::uuid[]) ORDER BY array_position($1::uuid[],id) NULLS LAST,name',[store.config.productIds])).rows;
-  const day=pricingDay(store.config.timeZone,clock());
-  return {slug:store.slug,config:store.config,pricingDay:day,businessStatus:businessStatus(store.config,clock()),products:products.map(p=>({id:p.id,name:p.name,priceCents:Number(p.price_cents),...productQuote(p,day),available:p.stock>0,unit:p.unit,brand:p.brand,category:p.category,imageId:p.image_id||null,imageUrl:p.image_id?`/api/v1/public/stores/${encodeURIComponent(store.slug)}/products/${p.id}/image`:''}))};
- })})));
- app.post('/api/v1/public/stores/:slug/start',starts,route(async req=>{
-  const {phone}=z.object({phone:z.string().min(8).max(40)}).strict().parse(req.body),normalized=normalizePhone(phone),token=randomBytes(32).toString('hex');
-  return {status:201,data:await publicStorefront(database,req.params.slug,tokenHash(token),async(c,store)=>{
-   if(!businessStatus(store.config,clock()).open)throw httpError(409,'A loja não está recebendo pedidos neste momento.','STORE_CLOSED');
-   await c.query('INSERT INTO bansir.checkout_sessions(tenant_id,establishment_id,token_hash,phone) VALUES($1,$2,$3,$4)',[store.tenant_id,store.establishment_id,tokenHash(token),normalized]);
-   // Never return customer ID, name, document, address or even whether this phone is registered.
-   return {token,phone:normalized};
-  })};
- }));
- app.post('/api/v1/public/stores/:slug/geocode',rateLimit({windowMs:3600000,limit:20,standardHeaders:'draft-7',legacyHeaders:false}),route(async req=>{
-  const {address}=z.object({address:z.string().trim().min(8).max(300)}).strict().parse(req.body);
-  const origin=await publicStorefront(database,req.params.slug,checkoutToken(req),async(c,store)=>{await checkout(c);return point(store.config.location);});
-  const results=await geocoder.search(address,origin,req.params.slug);
-  await publicStorefront(database,req.params.slug,checkoutToken(req),async c=>{await checkout(c);});return {data:results};
- }));
- app.post('/api/v1/public/stores/:slug/orders',writes,route(async req=>{
-  const data=publicOrderInput.parse(req.body),fingerprint=fiscalDraftHash(data);
-  return {status:201,data:await publicStorefront(database,req.params.slug,checkoutToken(req),async(c,store)=>{
+export async function submitStorefrontOrder(c,store,input,clock){
+ const data=publicOrderInput.parse(input),fingerprint=fiscalDraftHash(data);
    const session=await checkout(c);
    if(data.deliveryLocation&&data.fulfillment!=='delivery')throw httpError(400,'Localização só se aplica a entrega.','INVALID_LOCATION');
    await c.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`order:${session.id}:${data.requestKey}`]);
@@ -131,7 +93,7 @@ export function mountPublicStorefront(app,{database,route,clock=()=>new Date(),i
    if(new Set(data.items.map(i=>i.productId)).size!==data.items.length)throw httpError(400,'Agrupe os itens repetidos.','DUPLICATE_PRODUCT');
    if(data.items.some(i=>!store.config.productIds.includes(i.productId)))throw httpError(400,'Um produto não está mais disponível neste link.','PRODUCT_UNAVAILABLE');
    const products=(await c.query('SELECT id,name,price_cents,fulfillment_pricing,gas_do_povo,gas_do_povo_delivery,stock FROM bansir.products WHERE id=ANY($1::uuid[])',[data.items.map(i=>i.productId)])).rows;
-   const items=data.items.map(i=>{const p=products.find(p=>p.id===i.productId);if(!p||p.stock<i.quantity)throw httpError(409,'Um produto não possui a quantidade disponível.','STOCK_UNAVAILABLE');const quote=productQuote(p,day);if(data.fulfillment==='delivery'&&!quote.allowDelivery)throw httpError(409,'Gás do Povo disponível somente para retirada na loja. Remova o produto ou escolha retirada.','PROGRAM_PICKUP_ONLY');const price=data.fulfillment==='delivery'?quote.deliveryCents:quote.pickupCents;if(price!==i.expectedUnitPriceCents)throw httpError(409,'O preço foi atualizado. Recarregue os produtos antes de confirmar.','PRICE_CHANGED');return {productId:p.id,name:p.name,quantity:i.quantity,priceCents:price,deliveryFeePerUnitCents:quote.deliveryFeePerUnitCents,deliveryIncluded:data.fulfillment==='delivery'&&quote.deliveryIncluded,gasDoPovo:quote.gasDoPovo};});
+   const items=data.items.map(i=>{const p=products.find(p=>p.id===i.productId);if(!p||p.stock<i.quantity)throw httpError(409,'Um produto não possui a quantidade disponível.','STOCK_UNAVAILABLE');const quote=productQuote(p,day);if(data.fulfillment==='delivery'&&!quote.allowDelivery)throw httpError(409,'Gás do Povo disponível somente para retirada na loja. Remova o produto ou escolha retirada.','PROGRAM_PICKUP_ONLY');const price=data.fulfillment==='delivery'?quote.deliveryCents:quote.pickupCents;if(price!==i.expectedUnitPriceCents)throw httpError(409,'O preço foi atualizado. Recarregue os produtos antes de confirmar.','PRICE_CHANGED');return {productId:p.id,name:p.name,quantity:i.quantity,priceCents:price,singleUnitSupplementCents:quote.singleUnitSupplementCents,deliveryFeePerUnitCents:quote.deliveryFeePerUnitCents,deliveryIncluded:data.fulfillment==='delivery'&&quote.deliveryIncluded,gasDoPovo:quote.gasDoPovo};});
    const shipping=basketShipping(items,data.fulfillment,normalShipping);if(shipping!==data.expectedShippingCents)throw httpError(409,'O frete foi atualizado. Confira o pedido novamente.','SHIPPING_CHANGED');
    const subtotal=items.reduce((n,i)=>n+i.quantity*i.priceCents,0),total=subtotal+shipping;if(total>1000000000)throw httpError(400,'Valor do pedido acima do limite.','INVALID_TOTAL');
    const row=(await c.query(`INSERT INTO bansir.storefront_orders(tenant_id,establishment_id,checkout_session_id,request_key,request_hash,customer_name,delivery_address,fulfillment,zone_id,items,subtotal_cents,shipping_cents,total_cents,pricing_context,delivery_location,preferred_payment,requested_payment)
@@ -139,6 +101,105 @@ export function mountPublicStorefront(app,{database,route,clock=()=>new Date(),i
    const orderCode=String(row.id).slice(0,8).toUpperCase(),formattedTotal=(Number(row.total_cents)/100).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
    await c.query('SELECT bansir.enqueue_storefront_whatsapp($1,$2,$3,$4,$5)',[store.tenant_id,store.establishment_id,row.id,session.phone,`Recebemos seu pedido #${orderCode} (${formattedTotal})! Nossa equipe já está conferindo e avisaremos por aqui assim que for confirmado.`]);
    return {id:row.id,status:row.status,totalCents:Number(row.total_cents)};
+}
+
+export function mountPublicStorefront(app,{database,route,clock=()=>new Date(),imageStorage,geocoder=createDeliveryGeocoder()}){
+ const sitemapLimit=rateLimit({windowMs:60000,limit:30,standardHeaders:'draft-7',legacyHeaders:false});
+ const reads=rateLimit({windowMs:60000,limit:120,standardHeaders:'draft-7',legacyHeaders:false});
+ const starts=rateLimit({windowMs:3600000,limit:20,standardHeaders:'draft-7',legacyHeaders:false});
+ const writes=rateLimit({windowMs:900000,limit:30,standardHeaders:'draft-7',legacyHeaders:false});
+ const serveSitemap=async(_req,res,next)=>{
+  try{
+   const now=clock().getTime();
+   if(!sitemapCache.xml||now>=sitemapCache.expiresAt){
+    if(!sitemapCache.pending)sitemapCache.pending=publicStorefrontSitemap(database).then(xml=>{sitemapCache={xml,expiresAt:clock().getTime()+60000,pending:null};return xml;}).catch(err=>{sitemapCache.pending=null;throw err;});
+    await sitemapCache.pending;
+   }
+   res.set({'Content-Type':'application/xml; charset=utf-8','Cache-Control':'public, max-age=300','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'"}).status(200).send(sitemapCache.xml);
+  }catch(e){next(e);}
+ };
+ app.get('/api/v1/public/stores/sitemap.xml',sitemapLimit,serveSitemap);
+ app.get('/sitemap.xml',sitemapLimit,serveSitemap);
+
+ const serveLlmsTxt=async(_req,res,next)=>{
+  try{
+   const now=clock().getTime();
+   if(!llmsCache.text||now>=llmsCache.expiresAt){
+    if(!llmsCache.pending)llmsCache.pending=publicStorefrontLlmsTxt(database,{clock}).then(text=>{llmsCache={text,expiresAt:clock().getTime()+300000,pending:null};return text;}).catch(err=>{llmsCache.pending=null;throw err;});
+    await llmsCache.pending;
+   }
+   res.set({'Content-Type':'text/markdown; charset=utf-8','Cache-Control':'public, max-age=300','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'"}).status(200).send(llmsCache.text);
+  }catch(e){next(e);}
+ };
+ app.get('/api/v1/public/stores/llms.txt',sitemapLimit,serveLlmsTxt);
+ app.get('/llms.txt',sitemapLimit,serveLlmsTxt);
+
+ const ssrCsp="base-uri 'self'; object-src 'none'; frame-ancestors 'none'";
+ const serveSsrPage=async(req,res,next)=>{
+  try{
+   const data=await publicStorefront(database,req.params.slug,null,(c,store)=>loadPublicStorefrontCatalog(c,store,clock));
+   const assetTags=await resolveSpaAssetTags({clock});
+   const html=renderStorefrontSsrHtml(data,{assetTags});
+   res.set({
+    'Content-Type':'text/html; charset=utf-8',
+    'Cache-Control':'public, max-age=60, s-maxage=300, stale-while-revalidate=600',
+    'X-Content-Type-Options':'nosniff',
+    'X-Frame-Options':'DENY',
+    'Referrer-Policy':'strict-origin-when-cross-origin',
+    'Content-Security-Policy':ssrCsp,
+    'X-Robots-Tag':'index, follow, max-image-preview:large'
+   }).status(200).send(html);
+  }catch(e){
+   if(e?.status===404||e?.name==='ZodError'){
+    res.set({'Content-Type':'text/html; charset=utf-8','X-Robots-Tag':'noindex, follow'}).status(404).send('<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><title>Loja indisponível | Bansir Gás e Água</title><meta name="robots" content="noindex,follow"></head><body><main><h1>Loja não encontrada</h1><p>Este link de pedidos não está disponível.</p></main></body></html>');
+    return;
+   }
+   next(e);
+  }
+ };
+ app.get('/api/v1/public/stores/:slug/page',reads,serveSsrPage);
+ app.get('/pedir/:slug',reads,serveSsrPage);
+
+ app.get('/api/v1/public/stores/:slug/products/:id/image',reads,async(req,res,next)=>{
+  try{const result=await publicStorefront(database,req.params.slug,null,async(c,store)=>{
+   const id=z.uuid().parse(req.params.id);
+   if(!store.config.productIds?.includes(id))throw httpError(404,'Imagem não encontrada.','NOT_FOUND');
+   const p=(await c.query('SELECT image_id,image_key,image_mime FROM bansir.products WHERE id=$1 AND active',[id])).rows[0];
+   if(!p?.image_key)throw httpError(404,'Imagem não encontrada.','NOT_FOUND');
+   return readProductImage(p,imageStorage);
+  });res.set({'Content-Type':result.mime,'Cache-Control':'public, max-age=86400','X-Content-Type-Options':'nosniff'}).send(result.body);}catch(e){next(e);}
+ });
+ app.get('/api/v1/public/stores/:slug',reads,route(async req=>({data:await publicStorefront(database,req.params.slug,null,(c,store)=>loadPublicStorefrontCatalog(c,store,clock))})));
+ app.post('/api/v1/public/stores/:slug/start',starts,route(async req=>{
+  const {phone}=z.object({phone:z.string().min(8).max(40)}).strict().parse(req.body),normalized=normalizePhone(phone),token=randomBytes(32).toString('hex');
+  return {status:201,data:await publicStorefront(database,req.params.slug,tokenHash(token),async(c,store)=>{
+   if(!businessStatus(store.config,clock()).open)throw httpError(409,'A loja não está recebendo pedidos neste momento.','STORE_CLOSED');
+   await c.query('INSERT INTO bansir.checkout_sessions(tenant_id,establishment_id,token_hash,phone) VALUES($1,$2,$3,$4)',[store.tenant_id,store.establishment_id,tokenHash(token),normalized]);
+   // Never return customer ID, name, document, address or even whether this phone is registered.
+   return {token,phone:normalized};
+  })};
+ }));
+ app.post('/api/v1/public/stores/:slug/resume',starts,route(async req=>{
+  const {proof}=z.object({proof:z.string().regex(/^[a-f0-9]{64}$/)}).strict().parse(req.body);
+  const token=randomBytes(32).toString('hex'),hash=tokenHash(token);
+  return {status:201,data:await publicStorefront(database,req.params.slug,hash,async(c,store)=>{
+   await requireFeature(c,'whatsapp');
+   const profile=(await c.query('SELECT bansir.redeem_order_profile($1) AS data',[tokenHash(proof)])).rows[0]?.data;
+   if(!profile)throw httpError(410,'Este link expirou ou já foi usado. Envie MEU PEDIDO pelo WhatsApp ou continue com seu celular.','LINK_EXPIRED');
+   await c.query('INSERT INTO bansir.checkout_sessions(tenant_id,establishment_id,token_hash,phone) VALUES($1,$2,$3,$4)',[store.tenant_id,store.establishment_id,hash,profile.phone]);
+   return {token,phone:profile.phone,profile:profile.details};
+  })};
+ }));
+ app.post('/api/v1/public/stores/:slug/geocode',rateLimit({windowMs:3600000,limit:20,standardHeaders:'draft-7',legacyHeaders:false}),route(async req=>{
+  const {address}=z.object({address:z.string().trim().min(8).max(300)}).strict().parse(req.body);
+  const origin=await publicStorefront(database,req.params.slug,checkoutToken(req),async(c,store)=>{await checkout(c);return point(store.config.location);});
+  const results=await geocoder.search(address,origin,req.params.slug);
+  await publicStorefront(database,req.params.slug,checkoutToken(req),async c=>{await checkout(c);});return {data:results};
+ }));
+ app.post('/api/v1/public/stores/:slug/orders',writes,route(async req=>{
+  const data=publicOrderInput.parse(req.body);
+  return {status:201,data:await publicStorefront(database,req.params.slug,checkoutToken(req),async(c,store)=>{
+   return submitStorefrontOrder(c,store,data,clock);
   })};
  }));
  app.get('/api/v1/public/stores/:slug/orders/:id',reads,route(async req=>({data:await publicStorefront(database,req.params.slug,checkoutToken(req),async c=>{
@@ -261,12 +322,14 @@ export function mountStorefrontAdmin(app,{scoped}){
   const order=(await c.query('SELECT * FROM bansir.storefront_orders WHERE id=$1',[id])).rows[0];if(!order)throw httpError(404,'Pedido não encontrado.','NOT_FOUND');
   if(order.sale_id)return {data:await saleView(c,order.sale_id)};if(order.status!=='new')throw httpError(409,'Pedido já encerrado.','ORDER_CLOSED');
   if(input.routePlan){await requireFeature(c,'deliveries');if(!input.deliveryEmployeeId||order.fulfillment!=='delivery')throw httpError(400,'Escolha um entregador para aplicar a rota sugerida.','INVALID_ROUTE_PLAN');}
+  if(order.requested_agreement_id&&!input.useAgreement&&!input.preferredPayment)throw httpError(409,'Confirme o convênio solicitado ou selecione outra forma de pagamento.','AGREEMENT_PAYMENT_REQUIRED');
   if(input.useAgreement)await agreementLock(c,i);
   const customer=await createCustomer(c,i,{name:order.customer_name,phone:order.phone,document:'',address:order.delivery_address},{useExisting:true});
   if(input.useAgreement){
    await requireFeature(c,'agreements');
    agreementPermission(member,'use');
    const current=await customerAgreement(c,customer.id);
+   if(order.requested_agreement_id&&(!current?.active||current.id!==order.requested_agreement_id||input.agreementId&&input.agreementId!==current.id))throw httpError(409,'O convênio solicitado pelo WhatsApp precisa ser conferido antes de faturar.','AGREEMENT_REQUIRED');
    if(input.agreementId&&current?.id!==input.agreementId){
     agreementPermission(member,'manage');
     if(current)throw httpError(409,'Este cliente já tem outro convênio. Use o convênio atual ou altere o vínculo em Convênios.','AGREEMENT_MEMBER_EXISTS');
@@ -275,11 +338,28 @@ export function mountStorefrontAdmin(app,{scoped}){
      VALUES($1,$2,$3,$4,true) ON CONFLICT(tenant_id,establishment_id,agreement_id,customer_id) DO UPDATE SET active=true,updated_at=now()`,[i.tenantId,i.establishmentId,input.agreementId,customer.id]);
    }else if(!current?.active)throw httpError(409,'O cliente precisa de um convênio ativo para faturar o pedido.','AGREEMENT_REQUIRED');
   }
-  const sale=await registerSale(c,i,member,{requestKey:order.id,items:order.items.map(item=>({productId:item.productId,quantity:item.quantity,expectedUnitPriceCents:item.priceCents})),customerId:customer.id,deliveryMode:order.fulfillment,deliveryAddress:order.delivery_address,deliveryFeeCents:Number(order.shipping_cents),payment:{method:'pending',term:input.useAgreement?'credit':order.fulfillment==='delivery'?'delivery':'pickup'},...(input.deliveryEmployeeId?{deliveryEmployeeId:input.deliveryEmployeeId}:{})},{quotedItems:order.items});
+  const sale=await registerSale(c,i,member,{requestKey:order.id,items:order.items.map(item=>({productId:item.productId,quantity:item.quantity,expectedUnitPriceCents:item.priceCents})),customerId:customer.id,deliveryMode:order.fulfillment,deliveryAddress:order.delivery_address,deliveryFeeCents:Number(order.shipping_cents),payment:{method:'pending',term:input.useAgreement?'credit':order.fulfillment==='delivery'?'delivery':'pickup'},...(input.deliveryEmployeeId?{deliveryEmployeeId:input.deliveryEmployeeId}:{})},{quotedItems:order.items,preferredPayment:input.preferredPayment===undefined?order.preferred_payment:input.preferredPayment});
   if(order.delivery_location)await c.query("UPDATE bansir.delivery_tasks SET latitude=$2,longitude=$3,accuracy=$4,destination_source='customer-confirmed' WHERE sale_id=$1",[sale.id,order.delivery_location.latitude,order.delivery_location.longitude,order.delivery_location.accuracy]);
   if(input.routePlan)await applySuggestedInsertion(c,i,sale.id,input.deliveryEmployeeId,input.routePlan);
-  await c.query("UPDATE bansir.storefront_orders SET status='accepted',sale_id=$2,accepted_by=$3,customer_id=$4,preferred_payment=$5,updated_at=now() WHERE id=$1",[id,sale.id,i.userId,customer.id,input.preferredPayment===undefined?order.preferred_payment:input.preferredPayment]);
-  if(order.phone)await queueWhatsapp(c,i,{key:`storefront:accepted:${id}`,payload:{action:'storefront-status',permission:'sales',phone:order.phone,message:`Seu pedido na loja foi aceito e está sendo preparado!`}});
+  await c.query("UPDATE bansir.storefront_orders SET status='accepted',sale_id=$2,accepted_by=$3,customer_id=$4,preferred_payment=$5,payment_split=CASE WHEN $6 THEN NULL ELSE payment_split END,updated_at=now() WHERE id=$1",[id,sale.id,i.userId,customer.id,input.preferredPayment===undefined?order.preferred_payment:input.preferredPayment,input.preferredPayment!==undefined||!!input.useAgreement]);
+  if(order.phone){
+   let message='Seu pedido na loja foi aceito e está sendo preparado!';
+   if(input.useAgreement)message+='\nForma de pagamento: convênio.';
+   const method=input.preferredPayment===undefined?order.preferred_payment:input.preferredPayment;
+   const split=input.preferredPayment===undefined&&!input.useAgreement?order.payment_split:null;
+   const pixAmount=split?split.find(p=>p.method==='pix')?.amountCents:(method==='pix'?Number(order.total_cents):null);
+   if(split)message+='\nPagamento combinado: '+split.map(p=>({pix:'Pix',cash:'Dinheiro',credit_card:'Crédito',debit_card:'Débito'}[p.method])+': '+(p.amountCents/100).toLocaleString('pt-BR',{style:'currency',currency:'BRL'})).join(' + ');
+   if(pixAmount&&!input.useAgreement){
+    const {rows:[settings]}=await c.query('SELECT pix_key,document_id FROM bansir.store_settings WHERE tenant_id=$1 AND establishment_id=$2',[i.tenantId,i.establishmentId]);
+    const key=settings?.pix_key?.trim();
+    if(key){
+     const amount=(pixAmount/100).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
+     const isCnpj=key.replace(/[^0-9]/g,'')===settings.document_id.replace(/[^0-9]/g,'') && /^([0-9./-]+)$/.test(key) && key.replace(/[^0-9]/g,'').length===14;
+     message+=`\nValor no Pix: ${amount}\nChave Pix${isCnpj?' (CNPJ)':''}: ${key}\nApós pagar, envie o comprovante aqui na conversa para a equipe conferir.`;
+    }
+   }
+   await queueWhatsapp(c,i,{key:`storefront:accepted:${id}`,payload:{action:'storefront-status',permission:'sales',phone:order.phone,message}});
+  }
   return {status:201,data:sale};
  }));
  app.post('/api/v1/storefront/orders/:id/reject',scoped('sales',false,async(c,req)=>{

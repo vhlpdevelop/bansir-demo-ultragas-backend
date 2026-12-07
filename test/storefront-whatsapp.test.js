@@ -10,7 +10,7 @@ const TENANT_ID='11111111-1111-4111-8111-111111111111';
 const ESTABLISHMENT_ID='22222222-2222-4222-8222-222222222222';
 const USER_ID='33333333-3333-4333-8333-333333333333';
 
-function makeQueue({recent=1,optIn=true,greetingMessage='Olá!'}={}){
+function makeQueue({recent=1,optIn=true,excluded=false,botPaused=false,greetingMessage='Olá!'}={}){
  process.env.FISCAL_ENCRYPTION_KEY=process.env.FISCAL_ENCRYPTION_KEY||randomBytes(32).toString('base64');
  const encryptedToken=seal('test-meta-token',secretContext({tenantId:TENANT_ID,establishmentId:ESTABLISHMENT_ID},'whatsapp-meta'));
  const account={phone_number_id:'1234567890',waba_id:'9876543210',encrypted_token:encryptedToken,template_language:'pt_BR',delivery_template:'delivery_tpl',voucher_template:'voucher_tpl'};
@@ -21,13 +21,16 @@ function makeQueue({recent=1,optIn=true,greetingMessage='Olá!'}={}){
    const c={
     async query(sql){
      queries.push(sql);
+     if(sql.includes('ANY(bot_excluded_phones)'))return {rowCount:excluded?1:0};
+     if(sql.includes('AND bot_paused'))return {rowCount:botPaused?1:0};
      if(sql.includes('bansir.tenant_features()'))return {rows:[{features:{whatsapp:true,orderLink:true}}],rowCount:1};
      if(sql.includes('bansir.meta_sender_active'))return {rows:[{allowed:true}],rowCount:1};
      if(sql.includes('FROM bansir.meta_accounts'))return {rows:[account],rowCount:1};
      if(sql.includes('FROM bansir.meta_messages WHERE job_id'))return {rows:[],rowCount:0};
      if(sql.includes("direction='in'")&&sql.includes("interval '24 hours'"))return {rows:recent?[{1:1}]:[],rowCount:recent};
      if(sql.includes('FROM bansir.meta_contacts'))return {rows:optIn===undefined?[]:[{opt_in:optIn}],rowCount:optIn===undefined?0:1};
-     if(sql.includes('bansir.whatsapp_business_calendar()'))return {rows:[{config:{businessHours:{enabled:false}}}],rowCount:1};
+     if(sql.includes('current_order_bot_store'))return {rows:[{slug:'unit-test',config:{}}],rowCount:1};
+     if(sql.includes('SELECT received_at,body'))return {rows:[{received_at:new Date(),body:'Olá'}],rowCount:1};
      if(sql.includes('FROM bansir.meta_greetings'))return {rows:[{enabled:true,sender_user_id:USER_ID,message:greetingMessage,recipient_filter:null}],rowCount:1};
      return {rows:[],rowCount:0};
     }
@@ -45,7 +48,7 @@ test('auto-greeting with https link sends interactive cta_url button',async()=>{
   calls.push({url,body:JSON.parse(init.body)});
   return {ok:true,status:200,async text(){return JSON.stringify({messages:[{id:'wamid.greeting1'}]});}};
  };
- await processMetaJob(queue,{id:1,tenant_id:TENANT_ID,establishment_id:ESTABLISHMENT_ID,payload:{action:'auto-greeting',userId:USER_ID,permission:'settings',metaPhoneId:'1234567890',metaWabaId:'9876543210',phone:'5566999998888',message}},{transport,version:'v22.0'});
+ await processMetaJob(queue,{id:1,dedupe_key:'greeting:wamid.1',tenant_id:TENANT_ID,establishment_id:ESTABLISHMENT_ID,payload:{action:'auto-greeting',userId:USER_ID,permission:'settings',metaPhoneId:'1234567890',metaWabaId:'9876543210',phone:'5566999998888',message}},{transport,version:'v22.0'});
  assert.equal(calls.length,1);
  assert.equal(calls[0].body.type,'interactive');
  assert.equal(calls[0].body.interactive.type,'cta_url');
@@ -61,7 +64,7 @@ test('auto-greeting without link falls back to plain text',async()=>{
   calls.push({url,body:JSON.parse(init.body)});
   return {ok:true,status:200,async text(){return JSON.stringify({messages:[{id:'wamid.greeting2'}]});}};
  };
- await processMetaJob(queue,{id:2,tenant_id:TENANT_ID,establishment_id:ESTABLISHMENT_ID,payload:{action:'auto-greeting',userId:USER_ID,permission:'settings',metaPhoneId:'1234567890',metaWabaId:'9876543210',phone:'5566999998888',message}},{transport,version:'v22.0'});
+ await processMetaJob(queue,{id:2,dedupe_key:'greeting:wamid.2',tenant_id:TENANT_ID,establishment_id:ESTABLISHMENT_ID,payload:{action:'auto-greeting',userId:USER_ID,permission:'settings',metaPhoneId:'1234567890',metaWabaId:'9876543210',phone:'5566999998888',message}},{transport,version:'v22.0'});
  assert.equal(calls.length,1);
  assert.equal(calls[0].body.type,'text');
  assert.equal(calls[0].body.text.body,message);
@@ -79,10 +82,10 @@ test('storefront-status sends text inside 24h window and skips outside or opted-
  assert.equal(calls[0].body.text.body,'Seu pedido saiu para entrega!');
 
  const skippedOutside=await processMetaJob(makeQueue({recent:0,optIn:true}),{id:4,tenant_id:TENANT_ID,establishment_id:ESTABLISHMENT_ID,payload:{action:'storefront-status',userId:USER_ID,permission:'sales',metaPhoneId:'1234567890',metaWabaId:'9876543210',phone:'5566999998888',message:'Seu pedido saiu para entrega!'}},{transport,version:'v22.0'});
- assert.deepEqual(skippedOutside,{skipped:true});
+ assert.deepEqual(skippedOutside,{skipped:true,reason:'META_WINDOW_EXPIRED'});
 
  const skippedOptOut=await processMetaJob(makeQueue({recent:1,optIn:false}),{id:5,tenant_id:TENANT_ID,establishment_id:ESTABLISHMENT_ID,payload:{action:'storefront-status',userId:USER_ID,permission:'sales',metaPhoneId:'1234567890',metaWabaId:'9876543210',phone:'5566999998888',message:'Seu pedido saiu para entrega!'}},{transport,version:'v22.0'});
- assert.deepEqual(skippedOptOut,{skipped:true});
+ assert.deepEqual(skippedOptOut,{skipped:true,reason:'META_OPTED_OUT'});
  assert.equal(calls.length,1);
 });
 
@@ -125,3 +128,20 @@ test('migration 085 defines per-phone storefront rate limit helper',async()=>{
  assert.match(sql,/GRANT EXECUTE[\s\S]*TO bansir_storefront/i);
 });
 
+
+test('excluded contacts skip both automation paths before contacting Gemini or Meta',async()=>{
+ for(const action of ['auto-greeting','assistant']){
+  const queue=makeQueue({excluded:true});
+  const result=await processMetaJob(queue,{tenant_id:TENANT_ID,establishment_id:ESTABLISHMENT_ID,payload:{action,phone:'5567999999999'}},{version:'v25.0'});
+  assert.deepEqual(result,{skipped:true,reason:'META_MANUAL_CONTACT'});
+  assert.equal(queue.queries.length,1);
+ }
+});
+
+test('paused bot skips auto-greeting and assistant while keeping storefront-status working',async()=>{
+ for(const action of ['auto-greeting','assistant']){
+  const queue=makeQueue({botPaused:true});
+  const result=await processMetaJob(queue,{tenant_id:TENANT_ID,establishment_id:ESTABLISHMENT_ID,payload:{action,phone:'5567999999999'}},{version:'v25.0'});
+  assert.deepEqual(result,{skipped:true,reason:'META_BOT_PAUSED'});
+ }
+});
