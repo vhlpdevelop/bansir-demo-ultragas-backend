@@ -16,11 +16,52 @@ export function escapeHtml(value){
   .replace(/'/g,'&#39;');
 }
 
+function escapeXml(value){
+ return String(value??'')
+  .replace(/&/g,'&amp;')
+  .replace(/</g,'&lt;')
+  .replace(/>/g,'&gt;')
+  .replace(/"/g,'&quot;')
+  .replace(/'/g,'&apos;');
+}
+
 function escapeJsonLd(payload){
  return JSON.stringify(payload)
   .replace(/</g,'\\u003c')
   .replace(/>/g,'\\u003e')
   .replace(/&/g,'\\u0026');
+}
+
+function normalizeText(value){
+ return String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
+}
+
+export function deriveProductAliases(product){
+ const rawName=String(product?.name||'').trim();
+ if(!rawName)return [];
+ const n=normalizeText(rawName);
+ const isNew=/\b(novo|nova|vasilhame|casco|completo)\b/.test(n);
+ const aliases=[];
+
+ if(/\b(agua|galao)\b/.test(n)&&/\b20\s*(l|lt|lts|litros?)\b/.test(n)){
+  if(isNew)aliases.push('Galão de água 20L completo','Vasilhame de água 20L novo','Água mineral 20L com galão');
+  else aliases.push('Água','Água mineral 20L','Galão de água 20 litros','Recarga de água 20L');
+ }else if(/\b(agua|galao)\b/.test(n)&&/\b10\s*(l|lt|lts|litros?)\b/.test(n)){
+  if(isNew)aliases.push('Galão de água 10L completo','Vasilhame de água 10L novo');
+  else aliases.push('Água 10L','Água mineral 10 litros','Galão de água 10L');
+ }else if(/\b(glp|gas|botijao|p\s*13)\b/.test(n)&&(/\b13\s*kg\b/.test(n)||/\bp\s*[- ]?13\b/.test(n))){
+  if(isNew)aliases.push('Botijão de gás completo 13kg','Casco de gás P13 novo','Botijão P13 com gás');
+  else aliases.push('Gás','Gás de cozinha','Botijão de gás 13kg','Gás P13','Recarga de gás 13kg');
+ }else if(/\b(glp|gas|botijao|p\s*20)\b/.test(n)&&(/\b20\s*kg\b/.test(n)||/\bp\s*[- ]?20\b/.test(n))){
+  aliases.push('Gás P20','Gás para empilhadeira 20kg','Botijão de gás 20kg');
+ }else if(/\b(glp|gas|cilindro|p\s*45)\b/.test(n)&&(/\b45\s*kg\b/.test(n)||/\bp\s*[- ]?45\b/.test(n))){
+  aliases.push('Gás P45','Cilindro de gás 45kg','Gás comercial 45kg');
+ }
+
+ if(product?.gasDoPovo){
+  aliases.push('Gás do Povo','Vale-gás');
+ }
+ return [...new Set(aliases)];
 }
 
 function formatBrl(cents){
@@ -66,43 +107,53 @@ export function computeStorefrontProductOffers(product,config){
 
  let deliverySingleCents=null;
  let deliveryMultiCents=null;
+ let shippingFeeCents=null;
  let deliveryNote='';
 
  if(allowDelivery){
   if(product.deliveryFeePerUnitCents!=null){
    const perUnit=Number(product.deliveryFeePerUnitCents||0);
    const singleSup=Number(product.singleUnitSupplementCents||0);
-   deliverySingleCents=deliveryBaseCents+perUnit+singleSup;
+   shippingFeeCents=perUnit+singleSup;
+   deliverySingleCents=deliveryBaseCents+shippingFeeCents;
    deliveryMultiCents=singleSup>0?deliveryBaseCents+perUnit:null;
    deliveryNote=singleSup>0
     ?`Entrega 1 un.: ${formatBrl(deliverySingleCents)} · A partir de 2 un.: ${formatBrl(deliveryMultiCents)} cada`
     :`Entrega: ${formatBrl(deliverySingleCents)}`;
   }else if(product.deliveryIncluded){
+   shippingFeeCents=0;
    deliverySingleCents=deliveryBaseCents;
    deliveryNote=`Entrega inclusa: ${formatBrl(deliverySingleCents)}`;
   }else if(config.shippingMode==='fixed'){
    const fixed=Number(config.fixedShippingCents||0);
+   shippingFeeCents=fixed;
    deliverySingleCents=deliveryBaseCents+fixed;
    deliveryNote=fixed>0
     ?`Entrega: ${formatBrl(deliveryBaseCents)} + taxa fixa ${formatBrl(fixed)}`
     :`Entrega grátis: ${formatBrl(deliverySingleCents)}`;
   }else{
+   const zoneFees=(config.zones||[]).map(z=>Number(z.feeCents||0)).filter(Number.isFinite);
+   shippingFeeCents=zoneFees.length?Math.min(...zoneFees):0;
    deliverySingleCents=deliveryBaseCents;
    deliveryNote=`Entrega: ${formatBrl(deliveryBaseCents)} + taxa por região`;
   }
  }
 
+ const basePriceCents=allowPickup?pickupCents:(deliveryBaseCents||pickupCents);
+
  return {
   allowPickup,
   pickupCents:allowPickup?pickupCents:null,
   allowDelivery,
+  basePriceCents,
+  shippingFeeCents,
   deliverySingleCents,
   deliveryMultiCents,
   deliveryNote
  };
 }
 
-function resolveProductImageUrl(product,slug,apiOrigin){
+function resolveProductImageUrl(product,slug,apiOrigin,fallbackImageUrl){
  const cleanApi=String(apiOrigin||DEFAULT_API_ORIGIN).replace(/\/+$/,'');
  if(product.imageId){
   return `${cleanApi}/api/v1/public/stores/${encodeURIComponent(slug)}/products/${encodeURIComponent(product.id)}/image?v=${encodeURIComponent(product.imageId)}`;
@@ -110,7 +161,7 @@ function resolveProductImageUrl(product,slug,apiOrigin){
  const raw=String(product.imageUrl||'').trim();
  if(/^https?:\/\//i.test(raw))return raw;
  if(raw.startsWith('/api/'))return `${cleanApi}${raw}`;
- return '';
+ return fallbackImageUrl||'';
 }
 
 function summarizeDescription(text,max=160){
@@ -157,7 +208,7 @@ export function buildStorefrontSeoPayload(store,{publicOrigin=DEFAULT_PUBLIC_ORI
  const genericDesc=/^escolha seus produtos e envie seu pedido para a loja\.?$/i.test(rawDesc);
  const autoDesc=[
   `${name}${locality?` em ${locality}`:''}.`,
-  productHighlights.length?`Produtos e preços: ${productHighlights.join(', ')}.`:'',
+  productHighlights.length?`Peça gás e água online: ${productHighlights.join(', ')}.`:'',
   addressText?`Endereço: ${addressText}.`:''
  ].filter(Boolean).join(' ');
  const description=summarizeDescription(genericDesc||!rawDesc?autoDesc:`${rawDesc} ${productHighlights.length?`Preços: ${productHighlights.join(', ')}.`:''}`,160);
@@ -177,73 +228,92 @@ export function buildStorefrontSeoPayload(store,{publicOrigin=DEFAULT_PUBLIC_ORI
  const lng=Number(c.location?.longitude);
  const hasCoords=c.location?.latitude!==null&&c.location?.latitude!==undefined&&Number.isFinite(lat)&&Number.isFinite(lng);
 
+ const returnPolicy={
+  '@type':'MerchantReturnPolicy',
+  applicableCountry:'BR',
+  returnPolicyCategory:'https://schema.org/MerchantReturnFiniteReturnWindow',
+  merchantReturnDays:7,
+  returnMethod:'https://schema.org/ReturnInStore',
+  returnFees:'https://schema.org/FreeReturn'
+ };
+
+ const sellerSummary={
+  '@type':'LocalBusiness',
+  '@id':storeId,
+  name,
+  url:canonicalUrl,
+  ...(phoneText?{telephone:phoneText}:{}),
+  ...(parsedAddress?{address:parsedAddress}:{})
+ };
+
  const schemaProducts=products.map(p=>{
   const pricing=computeStorefrontProductOffers(p,c);
-  const prodImg=resolveProductImageUrl(p,slug,cleanApi);
+  const aliases=deriveProductAliases(p);
+  const prodImg=resolveProductImageUrl(p,slug,cleanApi,imageUrl);
   const availability=p.available?'https://schema.org/InStock':'https://schema.org/OutOfStock';
   const productId=`${canonicalUrl}#product-${encodeURIComponent(p.id)}`;
 
-  const offerEntries=[];
-  if(pricing.allowPickup){
-   offerEntries.push({
-    '@type':'Offer',
-    name:'Retirada na loja',
-    url:canonicalUrl,
-    priceCurrency:'BRL',
-    price:formatDecimalPrice(pricing.pickupCents),
-    availability,
-    seller:{'@id':storeId}
-   });
-  }
-  if(pricing.allowDelivery&&pricing.deliverySingleCents!==null){
-   if(!offerEntries.length||pricing.deliverySingleCents!==pricing.pickupCents){
-    offerEntries.push({
-     '@type':'Offer',
-     name:pricing.deliveryMultiCents
-      ?`Entrega (1 un. ${formatBrl(pricing.deliverySingleCents)}; 2+ un. ${formatBrl(pricing.deliveryMultiCents)}/un.)`
-      :'Entrega',
-     url:canonicalUrl,
-     priceCurrency:'BRL',
-     price:formatDecimalPrice(pricing.deliverySingleCents),
-     availability,
-     seller:{'@id':storeId}
-    });
-   }
-  }
-
-  let offers;
-  if(offerEntries.length===1){
-   offers=offerEntries[0];
-  }else if(offerEntries.length>1){
-   const prices=offerEntries.map(o=>Number(o.price));
-   offers={
-    '@type':'AggregateOffer',
-    priceCurrency:'BRL',
-    lowPrice:Math.min(...prices).toFixed(2),
-    highPrice:Math.max(...prices).toFixed(2),
-    offerCount:offerEntries.length,
-    offers:offerEntries
-   };
-  }
-
   const descParts=[
+   aliases.length?`Também buscado como: ${aliases.join(', ')}`:'',
    p.brand?`Marca: ${p.brand}`:'',
-   pricing.allowPickup?`Retirada na loja: ${formatBrl(pricing.pickupCents)}`:'',
+   pricing.allowPickup?`Retirada na loja (${name}): ${formatBrl(pricing.pickupCents)}`:'',
    pricing.deliveryNote||'',
+   locality?`Atendimento em ${locality}`:'',
    p.gasDoPovo?'Elegível ao programa Gás do Povo':''
   ].filter(Boolean);
+
+  const shippingDetails=pricing.allowDelivery&&pricing.shippingFeeCents!==null?{
+   '@type':'OfferShippingDetails',
+   shippingRate:{
+    '@type':'MonetaryAmount',
+    value:formatDecimalPrice(pricing.shippingFeeCents),
+    currency:'BRL'
+   },
+   shippingDestination:{
+    '@type':'DefinedRegion',
+    addressCountry:'BR',
+    ...(parsedAddress?.addressRegion?{addressRegion:parsedAddress.addressRegion}:{})
+   },
+   deliveryTime:{
+    '@type':'ShippingDeliveryTime',
+    handlingTime:{'@type':'QuantitativeValue',minValue:0,maxValue:0,unitCode:'DAY'},
+    transitTime:{'@type':'QuantitativeValue',minValue:0,maxValue:0,unitCode:'DAY'}
+   }
+  }:undefined;
+
+  const offer={
+   '@type':'Offer',
+   url:canonicalUrl,
+   priceCurrency:'BRL',
+   price:formatDecimalPrice(pricing.basePriceCents),
+   availability,
+   itemCondition:'https://schema.org/NewCondition',
+   hasMerchantReturnPolicy:returnPolicy,
+   ...(shippingDetails?{shippingDetails}:{}),
+   seller:sellerSummary
+  };
 
   return {
    '@type':'Product',
    '@id':productId,
+   sku:String(p.id),
    name:String(p.name).trim(),
-   ...(descParts.length?{description:descParts.join(' · ')}:{}),
-   ...(prodImg?{image:prodImg}:{}),
+   ...(aliases.length?{alternateName:aliases}:{}),
+   description:descParts.join(' · ')||`${p.name} disponível em ${name}.`,
+   image:[prodImg],
    ...(p.brand?{brand:{'@type':'Brand',name:String(p.brand).trim()}}:{}),
    ...(p.category&&p.category!=='Sem categoria'?{category:String(p.category).trim()}:{}),
-   ...(offers?{offers}:{})
+   offers:offer
   };
  });
+
+ const deliveryMethods=[];
+ if(c.shippingMode==='fixed'||(Array.isArray(c.zones)&&c.zones.length>0)){
+  deliveryMethods.push('http://purl.org/goodrelations/v1#DeliveryModeOwnFleet');
+ }
+ if(c.allowPickup!==false){
+  deliveryMethods.push('http://purl.org/goodrelations/v1#DeliveryModePickUp');
+ }
 
  const localBusiness={
   '@type':'LocalBusiness',
@@ -257,11 +327,31 @@ export function buildStorefrontSeoPayload(store,{publicOrigin=DEFAULT_PUBLIC_ORI
   ...(locality?{areaServed:{'@type':'City',name:locality}}:{}),
   ...(hasCoords?{geo:{'@type':'GeoCoordinates',latitude:lat,longitude:lng}}:{}),
   ...(openingHours.length?{openingHoursSpecification:openingHours}:{}),
+  potentialAction:{
+   '@type':'OrderAction',
+   target:{
+    '@type':'EntryPoint',
+    urlTemplate:canonicalUrl,
+    inLanguage:'pt-BR',
+    actionPlatform:[
+     'http://schema.org/DesktopWebPlatform',
+     'http://schema.org/MobileWebPlatform'
+    ]
+   },
+   ...(deliveryMethods.length?{deliveryMethod:deliveryMethods}:{})
+  },
   ...(schemaProducts.length?{
    hasOfferCatalog:{
     '@type':'OfferCatalog',
     name:`Catálogo e preços de ${name}`,
-    itemListElement:schemaProducts.map(p=>({'@id':p['@id']}))
+    itemListElement:schemaProducts.map(prod=>({
+     '@type':'Offer',
+     itemOffered:{'@id':prod['@id']},
+     priceCurrency:prod.offers.priceCurrency,
+     price:prod.offers.price,
+     availability:prod.offers.availability,
+     url:canonicalUrl
+    }))
    }
   }:{})
  };
@@ -341,11 +431,14 @@ export function renderStorefrontSsrHtml(store,{publicOrigin=DEFAULT_PUBLIC_ORIGI
 
  const productsHtml=products.map(p=>{
   const pricing=computeStorefrontProductOffers(p,c);
-  const imgUrl=resolveProductImageUrl(p,store.slug,cleanApi);
-  return `<article itemscope itemtype="https://schema.org/Product">
+  const aliases=deriveProductAliases(p);
+  const imgUrl=resolveProductImageUrl(p,store.slug,cleanApi,seo.imageUrl);
+  return `<article>
     ${imgUrl?`<img src="${escapeHtml(imgUrl)}" alt="${escapeHtml(p.name)}" loading="lazy" width="180" height="180" />`:''}
-    <h3 itemprop="name">${escapeHtml(p.name)}</h3>
-    ${p.brand?`<p>Marca: <span itemprop="brand">${escapeHtml(p.brand)}</span></p>`:''}
+    <h3>${escapeHtml(p.name)}</h3>
+    ${aliases.length?`<p>Também buscado como: ${escapeHtml(aliases.join(' · '))}</p>`:''}
+    ${p.brand?`<p>Marca: ${escapeHtml(p.brand)}</p>`:''}
+    <p>Loja: ${escapeHtml(seo.name)}${seo.addressText?` — ${escapeHtml(seo.addressText)}`:''}</p>
     <p>Disponibilidade: ${p.available?'Disponível em estoque':'Indisponível no momento'}</p>
     ${pricing.allowPickup?`<p><strong>Retirada na loja:</strong> ${escapeHtml(formatBrl(pricing.pickupCents))}</p>`:''}
     ${pricing.deliveryNote?`<p><strong>${escapeHtml(pricing.deliveryNote)}</strong></p>`:''}
@@ -407,6 +500,56 @@ export function renderStorefrontSsrHtml(store,{publicOrigin=DEFAULT_PUBLIC_ORIGI
     </div>
   </body>
 </html>`;
+}
+
+export function renderStorefrontMerchantFeedXml(store,{publicOrigin=DEFAULT_PUBLIC_ORIGIN,apiOrigin=DEFAULT_API_ORIGIN}={}){
+ const seo=buildStorefrontSeoPayload(store,{publicOrigin,apiOrigin});
+ const c=store.config||{};
+ const cleanApi=String(apiOrigin||DEFAULT_API_ORIGIN).replace(/\/+$/,'');
+ const products=(Array.isArray(store.products)?store.products:[]).filter(p=>p&&p.id&&p.name);
+
+ const itemsXml=products.map(p=>{
+  const pricing=computeStorefrontProductOffers(p,c);
+  const aliases=deriveProductAliases(p);
+  const imgUrl=resolveProductImageUrl(p,store.slug,cleanApi,seo.imageUrl);
+  const title=aliases.length?`${p.name} (${aliases.slice(0,2).join(' / ')})`:p.name;
+  const desc=[
+   `${p.name} em ${seo.name}${seo.locality?` (${seo.locality})`:''}.`,
+   aliases.length?`Nomes adicionais: ${aliases.join(', ')}.`:'',
+   pricing.allowPickup?`Retirada na loja: ${formatBrl(pricing.pickupCents)}.`:'',
+   pricing.deliveryNote?`${pricing.deliveryNote}.`:'',
+   seo.addressText?`Endereço: ${seo.addressText}.`:''
+  ].filter(Boolean).join(' ');
+
+  const shippingXml=pricing.allowDelivery&&pricing.shippingFeeCents!==null
+   ?`\n      <g:shipping>\n        <g:country>BR</g:country>\n        <g:service>Entrega local</g:service>\n        <g:price>${formatDecimalPrice(pricing.shippingFeeCents)} BRL</g:price>\n      </g:shipping>`
+   :'';
+
+  return `    <item>
+      <g:id>${escapeXml(p.id)}</g:id>
+      <g:title>${escapeXml(title.slice(0,150))}</g:title>
+      <g:description>${escapeXml(desc.slice(0,5000))}</g:description>
+      <g:link>${escapeXml(seo.canonicalUrl)}?itens=${escapeXml(p.id)}:1</g:link>
+      <g:image_link>${escapeXml(imgUrl)}</g:image_link>
+      <g:availability>${p.available?'in_stock':'out_of_stock'}</g:availability>
+      <g:price>${formatDecimalPrice(pricing.basePriceCents)} BRL</g:price>
+      <g:condition>new</g:condition>
+      ${p.brand?`<g:brand>${escapeXml(p.brand)}</g:brand>`:`<g:brand>${escapeXml(seo.name)}</g:brand>`}
+      <g:identifier_exists>no</g:identifier_exists>
+      <g:custom_label_0>${escapeXml(store.slug)}</g:custom_label_0>${shippingXml}
+    </item>`;
+ }).join('\n');
+
+ return `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:g="http://base.google.com/ns/1.0">
+  <channel>
+    <title>${escapeXml(seo.name)} — Catálogo de Produtos</title>
+    <link>${escapeXml(seo.canonicalUrl)}</link>
+    <description>${escapeXml(seo.description)}</description>
+${itemsXml}
+  </channel>
+</rss>
+`;
 }
 
 export async function loadPublicStorefrontCatalog(c,store,clock=()=>new Date()){
@@ -474,7 +617,9 @@ export async function publicStorefrontLlmsTxt(database,{publicOrigin=DEFAULT_PUB
     for(const p of products){
      const q={...p,priceCents:Number(p.price_cents),...productQuote(p,day),available:p.stock>0};
      const offer=computeStorefrontProductOffers(q,st.config||{});
+     const aliases=deriveProductAliases(q);
      const parts=[
+      aliases.length?`Também buscado como: ${aliases.join(', ')}`:'',
       offer.allowPickup?`Retirada: ${formatBrl(offer.pickupCents)}`:'',
       offer.deliveryNote||'',
       q.available?'Disponível':'Indisponível'

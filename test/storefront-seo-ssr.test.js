@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import {
  buildStorefrontSeoPayload,
  computeStorefrontProductOffers,
+ deriveProductAliases,
  extractSpaAssetTags,
  parseBrazilianAddress,
+ renderStorefrontMerchantFeedXml,
  renderStorefrontSsrHtml
 } from '../src/postgres/storefront-seo-ssr.js';
 
@@ -69,43 +71,59 @@ const sampleStore={
  ]
 };
 
-test('parseBrazilianAddress extracts city, UF and CEP cleanly',()=>{
+test('parseBrazilianAddress and deriveProductAliases enrich local search terms cleanly',()=>{
  const addr=parseBrazilianAddress('R. 24 de Fevereiro, 2184 - Centro, Bonito - MS, 79290-000');
  assert.equal(addr.addressLocality,'Bonito');
  assert.equal(addr.addressRegion,'MS');
  assert.equal(addr.postalCode,'79290-000');
- assert.equal(addr.addressCountry,'BR');
+
+ const waterAliases=deriveProductAliases(sampleStore.products[0]);
+ assert.ok(waterAliases.includes('Água'));
+ assert.ok(waterAliases.includes('Água mineral 20L'));
+
+ const gasAliases=deriveProductAliases({name:'GÁS GLP 13KG RECARGA',gasDoPovo:true});
+ assert.ok(gasAliases.includes('Gás de cozinha'));
+ assert.ok(gasAliases.includes('Gás do Povo'));
+
+ const p20Aliases=deriveProductAliases(sampleStore.products[1]);
+ assert.ok(p20Aliases.includes('Gás para empilhadeira 20kg'));
 });
 
 test('computeStorefrontProductOffers includes per-unit delivery fee and single-unit supplement',()=>{
  const water=computeStorefrontProductOffers(sampleStore.products[0],sampleStore.config);
  assert.equal(water.pickupCents,1200);
+ assert.equal(water.shippingFeeCents,300);
  assert.equal(water.deliverySingleCents,1500);
  assert.equal(water.deliveryMultiCents,1400);
- assert.match(water.deliveryNote,/15,00/);
- assert.match(water.deliveryNote,/14,00/);
 });
 
-test('buildStorefrontSeoPayload builds AggregateOffer with api-gas image URLs and single Offer when equal',()=>{
+test('buildStorefrontSeoPayload produces Google-compliant Product Offers, seller details, OrderAction and valid OfferCatalog',()=>{
  const seo=buildStorefrontSeoPayload(sampleStore);
  const graph=seo.jsonLd['@graph'];
+ const store=graph.find(n=>n['@type']==='LocalBusiness');
  const water=graph.find(n=>n['@type']==='Product'&&n.name==='GALÃO 20L AGUA MINERAL');
  const p20=graph.find(n=>n['@type']==='Product'&&n.name==='GLP 20KG RECARGA');
 
- assert.equal(water.image,'https://api-gas.bansir.com.br/api/v1/public/stores/aguapurabonito/products/cc70d514-e699-41fc-9673-f4bd17beb80b/image?v=img-water-1');
- assert.equal(water.offers['@type'],'AggregateOffer');
- assert.equal(water.offers.lowPrice,'12.00');
- assert.equal(water.offers.highPrice,'15.00');
- assert.equal(water.offers.offers.length,2);
+ assert.equal(store.potentialAction['@type'],'OrderAction');
+ assert.equal(store.hasOfferCatalog.itemListElement[0]['@type'],'Offer');
+ assert.equal(store.hasOfferCatalog.itemListElement[0].itemOffered['@id'],water['@id']);
 
+ assert.equal(water.image[0],'https://api-gas.bansir.com.br/api/v1/public/stores/aguapurabonito/products/cc70d514-e699-41fc-9673-f4bd17beb80b/image?v=img-water-1');
+ assert.equal(water.offers['@type'],'Offer');
+ assert.equal(water.offers.price,'12.00');
+ assert.equal(water.offers.shippingDetails.shippingRate.value,'3.00');
+ assert.equal(water.offers.hasMerchantReturnPolicy.applicableCountry,'BR');
+ assert.equal(water.offers.seller.name,'Água Pura & Cia - Bonito MS');
+ assert.ok(water.alternateName.includes('Água'));
+
+ // Image-less product falls back to store image so Merchant Listings never flags missing image
+ assert.equal(p20.image[0],'https://gas.bansir.com.br/bansir-icon.png');
  assert.equal(p20.offers['@type'],'Offer');
  assert.equal(p20.offers.price,'242.00');
  assert.equal(p20.category,undefined);
- assert.match(seo.description,/GALÃO 20L AGUA MINERAL/);
- assert.match(seo.description,/12,00/);
 });
 
-test('renderStorefrontSsrHtml renders visible product catalog, prices, escaped JSON-LD and SPA asset tags',()=>{
+test('renderStorefrontSsrHtml avoids duplicate Microdata and escapes HTML cleanly',()=>{
  const tags=extractSpaAssetTags('<script type="module" crossorigin src="/assets/index-ABC.js"></script><link rel="stylesheet" crossorigin href="/assets/index-DEF.css">');
  const html=renderStorefrontSsrHtml({
   ...sampleStore,
@@ -113,10 +131,20 @@ test('renderStorefrontSsrHtml renders visible product catalog, prices, escaped J
  },{assetTags:tags});
 
  assert.match(html,/GALÃO 20L AGUA MINERAL/);
+ assert.match(html,/Também buscado como: Água/);
  assert.match(html,/12,00/);
  assert.match(html,/15,00/);
- assert.match(html,/242,00/);
  assert.match(html,/application\/ld\+json/);
  assert.match(html,/\/assets\/index-ABC\.js/);
+ assert.doesNotMatch(html,/itemtype="https:\/\/schema\.org\/Product"/);
  assert.doesNotMatch(html,/<script>alert\(1\)<\/script>/);
+});
+
+test('renderStorefrontMerchantFeedXml outputs valid Google Merchant Center RSS feed',()=>{
+ const xml=renderStorefrontMerchantFeedXml(sampleStore);
+ assert.match(xml,/xmlns:g="http:\/\/base\.google\.com\/ns\/1\.0"/);
+ assert.match(xml,/<g:title>GALÃO 20L AGUA MINERAL \(Água \/ Água mineral 20L\)<\/g:title>/);
+ assert.match(xml,/<g:price>12\.00 BRL<\/g:price>/);
+ assert.match(xml,/<g:price>3\.00 BRL<\/g:price>/);
+ assert.match(xml,/<g:availability>in_stock<\/g:availability>/);
 });

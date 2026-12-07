@@ -20,6 +20,7 @@ import {agreementLock,agreementPermission,customerAgreement} from './agreements.
 import {
  loadPublicStorefrontCatalog,
  publicStorefrontLlmsTxt,
+ renderStorefrontMerchantFeedXml,
  renderStorefrontSsrHtml,
  resolveSpaAssetTags
 } from './storefront-seo-ssr.js';
@@ -159,6 +160,13 @@ export function mountPublicStorefront(app,{database,route,clock=()=>new Date(),i
  };
  app.get('/api/v1/public/stores/:slug/page',reads,serveSsrPage);
  app.get('/pedir/:slug',reads,serveSsrPage);
+ app.get('/api/v1/public/stores/:slug/merchant-feed.xml',reads,async(req,res,next)=>{
+  try{
+   const data=await publicStorefront(database,req.params.slug,null,(c,store)=>loadPublicStorefrontCatalog(c,store,clock));
+   const xml=renderStorefrontMerchantFeedXml(data);
+   res.set({'Content-Type':'application/xml; charset=utf-8','Cache-Control':'public, max-age=300','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'"}).status(200).send(xml);
+  }catch(e){next(e);}
+ });
 
  app.get('/api/v1/public/stores/:slug/products/:id/image',reads,async(req,res,next)=>{
   try{const result=await publicStorefront(database,req.params.slug,null,async(c,store)=>{
