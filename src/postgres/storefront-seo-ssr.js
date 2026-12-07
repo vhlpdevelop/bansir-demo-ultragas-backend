@@ -315,12 +315,20 @@ export function buildStorefrontSeoPayload(store,{publicOrigin=DEFAULT_PUBLIC_ORI
   deliveryMethods.push('http://purl.org/goodrelations/v1#DeliveryModePickUp');
  }
 
+ const allPricesCents=schemaProducts.map(p=>Math.round(Number(p.offers?.price||0)*100)).filter(v=>Number.isFinite(v)&&v>0);
+ const priceRange=allPricesCents.length
+  ?(Math.min(...allPricesCents)===Math.max(...allPricesCents)
+    ?formatBrl(Math.min(...allPricesCents))
+    :`${formatBrl(Math.min(...allPricesCents))} - ${formatBrl(Math.max(...allPricesCents))}`)
+  :'';
+
  const localBusiness={
   '@type':'LocalBusiness',
   '@id':storeId,
   name,
   url:canonicalUrl,
   description,
+  ...(priceRange?{priceRange}:{}),
   ...(logoUrl?{image:logoUrl,logo:logoUrl}:{image:imageUrl}),
   ...(phoneText?{telephone:phoneText}:{}),
   ...(parsedAddress?{address:parsedAddress}:{}),

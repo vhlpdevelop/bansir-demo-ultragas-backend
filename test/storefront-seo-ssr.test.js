@@ -105,6 +105,7 @@ test('buildStorefrontSeoPayload produces Google-compliant Product Offers, seller
  const p20=graph.find(n=>n['@type']==='Product'&&n.name==='GLP 20KG RECARGA');
 
  assert.equal(store.potentialAction['@type'],'OrderAction');
+ assert.match(store.priceRange,/12,00.*242,00/);
  assert.equal(store.hasOfferCatalog.itemListElement[0]['@type'],'Offer');
  assert.equal(store.hasOfferCatalog.itemListElement[0].itemOffered['@id'],water['@id']);
 
