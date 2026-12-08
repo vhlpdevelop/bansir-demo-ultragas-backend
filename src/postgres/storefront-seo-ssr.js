@@ -489,8 +489,7 @@ export function renderStorefrontSsrHtml(store,{publicOrigin=DEFAULT_PUBLIC_ORIGI
     <div id="root">
       <main style="max-width:960px;margin:0 auto;padding:24px;font-family:system-ui,-apple-system,sans-serif;color:#17243c;line-height:1.6">
         <header>
-          <h1>${escapeHtml(seo.name)}</h1>
-          ${seo.headline?`<p><strong>${escapeHtml(seo.headline)}</strong></p>`:''}
+          <h1>${escapeHtml(`${seo.name}${seo.headline?` — ${seo.headline}`:' — Pedidos Online de Gás e Água'}`.slice(0,145))}</h1>
           <p>${escapeHtml(seo.description)}</p>
           ${seo.addressText?`<p><strong>Endereço:</strong> ${escapeHtml(seo.addressText)}</p>`:''}
           ${seo.phoneText?`<p><strong>WhatsApp / Telefone:</strong> <a href="https://wa.me/${escapeHtml(String(c.contactPhone||'').replace(/\D/g,''))}">${escapeHtml(seo.phoneText)}</a></p>`:''}
