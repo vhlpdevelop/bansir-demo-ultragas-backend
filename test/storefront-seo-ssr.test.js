@@ -5,6 +5,7 @@ import {
  computeStorefrontProductOffers,
  deriveProductAliases,
  extractSpaAssetTags,
+ isIndexableStorefront,
  parseBrazilianAddress,
  renderStorefrontMerchantFeedXml,
  renderStorefrontSsrHtml
@@ -148,4 +149,18 @@ test('renderStorefrontMerchantFeedXml outputs valid Google Merchant Center RSS f
  assert.match(xml,/<g:price>12\.00 BRL<\/g:price>/);
  assert.match(xml,/<g:price>3\.00 BRL<\/g:price>/);
  assert.match(xml,/<g:availability>in_stock<\/g:availability>/);
+});
+
+test('isIndexableStorefront blocks homologation and demo storefronts from indexing',()=>{
+ assert.equal(isIndexableStorefront('aguapurabonito',{name:'Agua Pura - Bonito MS'}),true);
+ assert.equal(isIndexableStorefront('bansir-homologacao-meta',{name:'Ultragás — Demonstração Bansir'}),false);
+ assert.equal(isIndexableStorefront('loja-teste',{name:'Minha Loja'}),false);
+
+ const demoHtml=renderStorefrontSsrHtml({
+  ...sampleStore,
+  slug:'bansir-homologacao-meta',
+  config:{...sampleStore.config,name:'Ultragás — Demonstração Bansir'}
+ });
+ assert.match(demoHtml,/content="noindex,nofollow"/);
+ assert.doesNotMatch(demoHtml,/storefront-schema-jsonld/);
 });

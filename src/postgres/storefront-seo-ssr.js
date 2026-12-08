@@ -6,6 +6,32 @@ const DAY_LABELS_PT=['Domingo','Segunda-feira','Terça-feira','Quarta-feira','Qu
 
 const DEFAULT_PUBLIC_ORIGIN='https://gas.bansir.com.br';
 const DEFAULT_API_ORIGIN='https://api-gas.bansir.com.br';
+export const INDEXNOW_KEY=process.env.INDEXNOW_KEY||'bansir8f3a2c91e4d670b5a19e84c2f7d1';
+
+export function isIndexableStorefront(slug,config={}){
+ const s=String(slug||'').trim().toLowerCase();
+ if(!s)return false;
+ if(/(?:^|-)(?:homologacao|homolog|demo|teste|test|sandbox|staging)(?:-|$)/i.test(s))return false;
+ const name=normalizeText(config?.name||'');
+ if(/\b(?:demonstracao|homologacao|loja de teste|ambiente de teste)\b/.test(name))return false;
+ return true;
+}
+
+export async function pingIndexNow(urls,{host='gas.bansir.com.br',key=INDEXNOW_KEY,fetchImpl=fetch}={}){
+ const list=(Array.isArray(urls)?urls:[]).filter(u=>typeof u==='string'&&u.startsWith(`https://${host}/`));
+ if(!list.length||!key)return {ok:false,skipped:true};
+ try{
+  const res=await fetchImpl('https://api.indexnow.org/indexnow',{
+   method:'POST',
+   headers:{'Content-Type':'application/json; charset=utf-8'},
+   body:JSON.stringify({host,key,keyLocation:`https://${host}/${key}.txt`,urlList:list}),
+   signal:AbortSignal.timeout(5000)
+  });
+  return {ok:res.ok||res.status===202,status:res.status};
+ }catch{
+  return {ok:false,status:0};
+ }
+}
 
 export function escapeHtml(value){
  return String(value??'')
@@ -423,12 +449,14 @@ export async function resolveSpaAssetTags({publicOrigin=DEFAULT_PUBLIC_ORIGIN,fe
 }
 
 export function renderStorefrontSsrHtml(store,{publicOrigin=DEFAULT_PUBLIC_ORIGIN,apiOrigin=DEFAULT_API_ORIGIN,assetTags=''}={}){
+ const indexable=isIndexableStorefront(store.slug,store.config);
  const seo=buildStorefrontSeoPayload(store,{publicOrigin,apiOrigin});
  const c=store.config||{};
  const cleanOrigin=String(publicOrigin||DEFAULT_PUBLIC_ORIGIN).replace(/\/+$/,'');
  const cleanApi=String(apiOrigin||DEFAULT_API_ORIGIN).replace(/\/+$/,'');
  const products=(Array.isArray(store.products)?store.products:[]).filter(p=>p&&p.id&&p.name);
  const themeColor=/^#[0-9a-fA-F]{6}$/.test(String(c.primaryColor||''))?c.primaryColor:'#061b3d';
+ const robotsMeta=indexable?'index,follow,max-image-preview:large':'noindex,nofollow';
 
  const hoursHtml=c.businessHours?.enabled&&Array.isArray(c.businessHours.days)
   ?`<section aria-label="Horário de atendimento"><h2>Horário de atendimento</h2><ul>${[1,2,3,4,5,6,0].map(day=>{
@@ -466,7 +494,7 @@ export function renderStorefrontSsrHtml(store,{publicOrigin=DEFAULT_PUBLIC_ORIGI
     <meta name="theme-color" content="${escapeHtml(themeColor)}" />
     <title>${escapeHtml(seo.title)}</title>
     <meta name="description" content="${escapeHtml(seo.description)}" />
-    <meta name="robots" content="index,follow,max-image-preview:large" />
+    <meta name="robots" content="${robotsMeta}" />
     <link rel="canonical" href="${escapeHtml(seo.canonicalUrl)}" />
     <meta property="og:type" content="website" />
     <meta property="og:locale" content="pt_BR" />
@@ -479,7 +507,7 @@ export function renderStorefrontSsrHtml(store,{publicOrigin=DEFAULT_PUBLIC_ORIGI
     <meta name="twitter:title" content="${escapeHtml(seo.title)}" />
     <meta name="twitter:description" content="${escapeHtml(seo.description)}" />
     <meta name="twitter:image" content="${escapeHtml(seo.imageUrl)}" />
-    <script id="storefront-schema-jsonld" type="application/ld+json">${escapeJsonLd(seo.jsonLd)}</script>
+    ${indexable?`<script id="storefront-schema-jsonld" type="application/ld+json">${escapeJsonLd(seo.jsonLd)}</script>`:''}
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,500;0,600;0,700;1,500&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -602,6 +630,7 @@ export async function publicStorefrontLlmsTxt(database,{publicOrigin=DEFAULT_PUB
    ''
   ];
   for(const st of stores){
+   if(!isIndexableStorefront(st.slug,st.config))continue;
    await c.query("SELECT set_config('app.tenant_id',$1,true),set_config('app.establishment_id',$2,true),set_config('app.public_checkout','true',true)",[st.tenant_id,st.establishment_id]);
    const enabled=(await c.query('SELECT bansir.tenant_features() AS f')).rows[0]?.f?.orderLink===true;
    if(!enabled)continue;

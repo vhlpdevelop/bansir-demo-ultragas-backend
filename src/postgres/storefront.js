@@ -18,7 +18,10 @@ import {queueWhatsapp} from './whatsapp.js';
 import {pricingDay,productQuote,basketShipping,storeTimeZones} from './product-pricing.js';
 import {agreementLock,agreementPermission,customerAgreement} from './agreements.js';
 import {
+ INDEXNOW_KEY,
+ isIndexableStorefront,
  loadPublicStorefrontCatalog,
+ pingIndexNow,
  publicStorefrontLlmsTxt,
  renderStorefrontMerchantFeedXml,
  renderStorefrontSsrHtml,
@@ -39,24 +42,29 @@ const escapeXml=s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(
 let sitemapCache={xml:'',expiresAt:0,pending:null};
 let llmsCache={text:'',expiresAt:0,pending:null};
 export function clearStorefrontSitemapCache(){sitemapCache={xml:'',expiresAt:0,pending:null};llmsCache={text:'',expiresAt:0,pending:null};}
-export async function publicStorefrontSitemap(database,{baseUrl='https://gas.bansir.com.br'}={}){
+export async function publicStorefrontSitemap(database,{baseUrl='https://gas.bansir.com.br',clock=()=>new Date()}={}){
  const c=await database.pool.connect();let discard;
  try{
   await c.query('BEGIN READ ONLY');await c.query('SET LOCAL ROLE bansir_storefront');
-  const rows=(await c.query('SELECT tenant_id,slug,updated_at FROM bansir.storefronts WHERE enabled ORDER BY slug LIMIT 5000')).rows;
+  const rows=(await c.query('SELECT tenant_id,slug,config,updated_at FROM bansir.storefronts WHERE enabled ORDER BY slug LIMIT 5000')).rows;
   const tenants=new Map();
-  for(const r of rows)if(!tenants.has(r.tenant_id)){
-   await c.query("SELECT set_config('app.tenant_id',$1,true)",[r.tenant_id]);
-   tenants.set(r.tenant_id,(await c.query('SELECT bansir.tenant_features() AS f')).rows[0]?.f?.orderLink===true);
+  const origin=String(baseUrl||'https://gas.bansir.com.br').replace(/\/+$/,'');
+  const urls=[];
+  for(const r of rows){
+   if(!slugInput.safeParse(r.slug).success||!isIndexableStorefront(r.slug,r.config))continue;
+   if(!tenants.has(r.tenant_id)){
+    await c.query("SELECT set_config('app.tenant_id',$1,true)",[r.tenant_id]);
+    tenants.set(r.tenant_id,(await c.query('SELECT bansir.tenant_features() AS f')).rows[0]?.f?.orderLink===true);
+   }
+   if(!tenants.get(r.tenant_id))continue;
+   const storeDate=r.updated_at?new Date(r.updated_at).toISOString().slice(0,10):'';
+   const todayDate=pricingDay(r.config?.timeZone,clock()).date;
+   const date=storeDate>todayDate?storeDate:todayDate;
+   const loc=escapeXml(`${origin}/pedir/${encodeURIComponent(r.slug)}`);
+   const lastmod=/^\d{4}-\d{2}-\d{2}$/.test(date)?`\n    <lastmod>${escapeXml(date)}</lastmod>`:'';
+   urls.push(`  <url>\n    <loc>${loc}</loc>${lastmod}\n    <changefreq>daily</changefreq>\n    <priority>0.9</priority>\n  </url>`);
   }
   await c.query('COMMIT');
-  const origin=String(baseUrl||'https://gas.bansir.com.br').replace(/\/+$/,'');
-  const urls=rows.filter(r=>tenants.get(r.tenant_id)&&slugInput.safeParse(r.slug).success).map(r=>{
-   const loc=escapeXml(`${origin}/pedir/${encodeURIComponent(r.slug)}`);
-   const date=r.updated_at?new Date(r.updated_at).toISOString().slice(0,10):'';
-   const lastmod=/^\d{4}-\d{2}-\d{2}$/.test(date)?`\n    <lastmod>${escapeXml(date)}</lastmod>`:'';
-   return `  <url>\n    <loc>${loc}</loc>${lastmod}\n    <changefreq>daily</changefreq>\n    <priority>0.9</priority>\n  </url>`;
-  });
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls.join('\n')}${urls.length?'\n':''}</urlset>\n`;
  }catch(e){try{await c.query('ROLLBACK');}catch(rollback){discard=rollback;}throw e;}finally{c.release(discard);}
 }
@@ -135,10 +143,43 @@ export function mountPublicStorefront(app,{database,route,clock=()=>new Date(),i
  app.get('/api/v1/public/stores/llms.txt',sitemapLimit,serveLlmsTxt);
  app.get('/llms.txt',sitemapLimit,serveLlmsTxt);
 
+ app.get('/robots.txt',sitemapLimit,(_req,res)=>{
+  const txt=[
+   'User-agent: OAI-SearchBot',
+   'Allow: /api/v1/public/stores/',
+   'Allow: /pedir/',
+   'Allow: /sitemap.xml',
+   'Allow: /llms.txt',
+   'Disallow: /api/v1/',
+   '',
+   'User-agent: ChatGPT-User',
+   'Allow: /api/v1/public/stores/',
+   'Allow: /pedir/',
+   'Allow: /sitemap.xml',
+   'Allow: /llms.txt',
+   'Disallow: /api/v1/',
+   '',
+   'User-agent: *',
+   'Allow: /api/v1/public/stores/',
+   'Allow: /pedir/',
+   'Allow: /sitemap.xml',
+   'Allow: /llms.txt',
+   'Disallow: /api/v1/',
+   '',
+   'Sitemap: https://gas.bansir.com.br/sitemap.xml',
+   ''
+  ].join('\n');
+  res.set({'Content-Type':'text/plain; charset=utf-8','Cache-Control':'public, max-age=3600','X-Content-Type-Options':'nosniff'}).status(200).send(txt);
+ });
+ app.get(`/${INDEXNOW_KEY}.txt`,sitemapLimit,(_req,res)=>{
+  res.set({'Content-Type':'text/plain; charset=utf-8','Cache-Control':'public, max-age=86400','X-Content-Type-Options':'nosniff'}).status(200).send(INDEXNOW_KEY);
+ });
+
  const ssrCsp="base-uri 'self'; object-src 'none'; frame-ancestors 'none'";
  const serveSsrPage=async(req,res,next)=>{
   try{
    const data=await publicStorefront(database,req.params.slug,null,(c,store)=>loadPublicStorefrontCatalog(c,store,clock));
+   const indexable=isIndexableStorefront(data.slug,data.config);
    const assetTags=await resolveSpaAssetTags({clock});
    const html=renderStorefrontSsrHtml(data,{assetTags});
    res.set({
@@ -148,7 +189,7 @@ export function mountPublicStorefront(app,{database,route,clock=()=>new Date(),i
     'X-Frame-Options':'DENY',
     'Referrer-Policy':'strict-origin-when-cross-origin',
     'Content-Security-Policy':ssrCsp,
-    'X-Robots-Tag':'index, follow, max-image-preview:large'
+    'X-Robots-Tag':indexable?'index, follow, max-image-preview:large':'noindex, nofollow'
    }).status(200).send(html);
   }catch(e){
    if(e?.status===404||e?.name==='ZodError'){
@@ -236,7 +277,12 @@ export function mountStorefrontAdmin(app,{scoped}){
   const count=(await c.query('SELECT id FROM bansir.products WHERE active AND id=ANY($1::uuid[])',[data.config.productIds])).rowCount;if(count!==data.config.productIds.length)throw httpError(400,'Selecione apenas produtos ativos deste estabelecimento.','INVALID_PRODUCTS');
   if(data.enabled&&!data.config.productIds.length)throw httpError(400,'Escolha os produtos antes de ativar o link.','EMPTY_CATALOG');
   if(previous)await c.query('UPDATE bansir.storefronts SET slug=$3,enabled=$4,config=$5,updated_at=now() WHERE tenant_id=$1 AND establishment_id=$2',[i.tenantId,i.establishmentId,data.slug,data.enabled,data.config]);
-  else await c.query('INSERT INTO bansir.storefronts(tenant_id,establishment_id,slug,enabled,config) VALUES($1,$2,$3,$4,$5)',[i.tenantId,i.establishmentId,data.slug,data.enabled,data.config]);clearStorefrontSitemapCache();return {data};
+  else await c.query('INSERT INTO bansir.storefronts(tenant_id,establishment_id,slug,enabled,config) VALUES($1,$2,$3,$4,$5)',[i.tenantId,i.establishmentId,data.slug,data.enabled,data.config]);
+  clearStorefrontSitemapCache();
+  if(data.enabled&&isIndexableStorefront(data.slug,data.config)){
+   void pingIndexNow([`https://gas.bansir.com.br/pedir/${encodeURIComponent(data.slug)}`,'https://gas.bansir.com.br/llms.txt']);
+  }
+  return {data};
  }));
  app.get('/api/v1/storefront/conversations',scoped('sales',true,async(c,req)=>{
   const page=z.coerce.number().int().min(0).max(10000).default(0).parse(req.query.page),search=z.string().max(200).default('').parse(req.query.search);
